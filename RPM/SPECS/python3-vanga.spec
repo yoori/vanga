@@ -1,6 +1,6 @@
 %global python3_pkgversion 3.12
 
-Name: python3-vanga
+Name: python3.12-vanga
 Version: %{vanga_version}
 Release: 1%{?dist}
 Summary: Vanga Python tree training library for Python 3.12
@@ -26,6 +26,8 @@ Requires: python3.12-scikit-learn >= 1.4
 Requires: python3.12-joblib >= 1.3
 Requires: python3.12-requests >= 2.31
 Provides: python3.12dist(vanga) = %{version}
+Provides: python3-vanga = %{version}
+Obsoletes: python3-vanga
 
 %description
 Python Dataset adapters, differentiable NODE tree models, trainers and export

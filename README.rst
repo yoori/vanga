@@ -87,7 +87,7 @@ Python RPM
 ----------
 
 ``PYTHON=/path/to/python3.12 bash RPM/build-python.sh`` builds the independent
-``python3-vanga`` noarch RPM and SRPM. The RPM spec uses ``pyproject-rpm-macros``
+``python3.12-vanga`` noarch RPM and SRPM. The RPM spec uses ``pyproject-rpm-macros``
 to build and install the wheel from a Python-only source archive; it does not
 compile the native C++ project or download dependencies. The spec declares
 ``python3.12-rpm-macros``, ``python3.12-devel`` and ``pyproject-rpm-macros`` as
