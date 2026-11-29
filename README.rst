@@ -150,7 +150,30 @@ warm-starts NODE on that topology, then prunes on secondary train while pruning
 does not increase its logloss beyond ``prune_epsilon``. The CLI option
 ``--independent-tries`` selects the number of searches (default 1).
 
-``fit`` returns the trainer. The output directory must be new. The default
+Start independent training in a new directory. To continue after interruption:
+
+.. code-block:: python
+
+  trainer.fit(primary_train, secondary_train, validation, "run", resume=True)
+
+The CLI equivalent is --resume with the original arguments. trainer.request_stop()
+(or CLI SIGTERM/SIGINT) requests a checkpoint at the next safe training boundary.
+The API then raises InterruptedError. A hard kill resumes from the last commit.
+resume.pt is replaced atomically every 3600 seconds by default and on phase
+transitions. checkpoint_interval_seconds sets the periodic interval. Keep the whole
+run directory, including completed tries and topology steps. Older runs without
+resume.pt cannot be resumed.
+
+Recovery reuses completed tries and restores the active topology, optimizer,
+random state, early stopping history and row cursors, including merged NODE
+training, pruning and evaluation. Only one process may own a directory.
+Provide fresh Dataset cursors at row zero. By default one streaming pass hashes
+each ordered input at startup. A caller which already verifies its immutable
+splits and feature schema may pass their combined fingerprint as data_identity.
+A changed fingerprint or training configuration is rejected. Reopening a complete
+run returns the final model without training it again.
+
+``fit`` returns the trainer. The default
 Python mode is ``vanga``: each node adds contributions from several independent
 feature checks, with shared checks for nodes on the same tree level.
 ``feature_mode="single"`` and ``"projection"`` retain the ODST variants.

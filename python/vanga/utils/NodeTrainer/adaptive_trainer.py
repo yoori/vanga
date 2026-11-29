@@ -17,6 +17,7 @@ import torch.nn.functional as functional
 from ...dataset import as_dataset, close_dataset, iter_batches
 from .adaptive_export import evaluate_hard_vanga, export_adaptive_vanga, prune_vanga
 from .adaptive_model import AdaptiveVangaModel
+from .checkpoint import durable_save, remaining_batches, restore_rng, rng_state
 from .trainer import (array_batches, check_pass, choose_device, collect_initial, describe_input,
                       make_batch, resources, write_json)
 
@@ -42,24 +43,28 @@ class NodeTrainer:
     self.seed, self.log_every_batches = seed, log_every_batches
 
   @staticmethod
-  def _soft_loss(model, dataset, scale, batch_size, n_features, device, input_mode):
-    total, rows = 0.0, 0
+  def _soft_loss(model, dataset, scale, batch_size, n_features, device, input_mode, poll=None,
+                 partial=(0.0, 0)):
+    total, rows = partial
     model.eval()
     with torch.no_grad():
-      for features, labels in iter_batches(dataset, batch_size, n_features):
+      batches = iter_batches(dataset, batch_size, n_features)
+      for features, labels in remaining_batches(batches, rows):
         inputs = make_batch(features, slice(None), device, input_mode, 1.0 / scale)
         targets = torch.as_tensor(labels, dtype=torch.float32, device=device)
         loss = functional.binary_cross_entropy_with_logits(
           model(inputs), targets, reduction='sum')
         total += float(loss.item())
         rows += len(labels)
+        if poll is not None:
+          poll((total, rows))
     if not rows:
       raise ValueError('empty NODE validation Dataset')
     return total / rows
 
   def fit(self, model, primary, secondary, scale, device, *, initial_batch=None,
           initial_exhausted=False,
-          n_features=None, on_epoch=None):
+          n_features=None, on_epoch=None, recovery=None):
     """Warm-start model parameters, reset Adam, train, and restore best secondary loss."""
     n_features = n_features or model.n_features
     torch.manual_seed(self.seed)
@@ -71,7 +76,37 @@ class NodeTrainer:
     significant_best, stale = float('inf'), 0
     history = []
 
-    for epoch in range(1, self.epochs + 1):
+    saved = recovery.state.get('node', {}) if recovery else {}
+    epoch = saved.get('epoch', 1)
+    # collect_initial consumed a prefix of the first pass. Later epochs start at row zero.
+    if initial_batch is not None and (epoch > 1 or 'finished' in saved) and not initial_exhausted:
+      for _ in iter_batches(primary, self.batch_size, n_features):
+        pass
+    if saved:
+      model.load_state_dict(saved['weights'])
+      restore_rng(saved['torch_rng'], device)
+      if 'finished' in saved:
+        return saved['finished']
+      optimizer.load_state_dict(saved['optimizer'])
+      rng.bit_generator.state = saved['rng']
+      history = saved['history']
+      best_loss, best_epoch, best_state = saved['best']
+      significant_best, stale = saved['stopping']
+    seen, train_loss = saved.get('partial', (0, 0.0))
+
+    batch_number = saved.get('batch', 0)
+    validation_partial = saved.get('validation_partial', (0.0, 0))
+
+    def poll(validation_cursor=(0.0, 0)):
+      if recovery and recovery.due():
+        recovery.state['node'] = dict(epoch=epoch, batch=batch_number, weights=model.state_dict(),
+          optimizer=optimizer.state_dict(), rng=rng.bit_generator.state, torch_rng=rng_state(device),
+          partial=(seen, train_loss), validation_partial=validation_cursor, history=history,
+          best=(best_loss, best_epoch, best_state),
+          stopping=(significant_best, stale))
+        recovery.commit()
+
+    while epoch <= self.epochs and stale < self.patience:
       model.train()
       if epoch == 1 and initial_batch is not None:
         source_batches = (() if initial_exhausted else
@@ -79,8 +114,8 @@ class NodeTrainer:
         batches = chain(array_batches(*initial_batch, self.batch_size), source_batches)
       else:
         batches = iter_batches(primary, self.batch_size, n_features)
-      seen, train_loss = 0, 0.0
-      for batch_number, (features, labels) in enumerate(batches, 1):
+      for batch_number, (features, labels) in enumerate(remaining_batches(batches, seen),
+                                                       batch_number + 1):
         order = rng.permutation(len(labels))
         inputs = make_batch(features, order, device, self.input_mode, 1.0 / scale)
         targets = torch.as_tensor(labels[order], dtype=torch.float32, device=device)
@@ -95,11 +130,13 @@ class NodeTrainer:
         if self.log_every_batches and batch_number % self.log_every_batches == 0 and on_epoch:
           on_epoch({'event': 'batch', 'epoch': epoch, 'rows': seen,
                     'train_logloss': train_loss / seen})
+        poll()
       if not seen:
         raise ValueError('empty primary training Dataset')
 
       secondary_loss = self._soft_loss(model, secondary, scale, self.eval_batch_size,
-                                       n_features, device, self.input_mode)
+                                       n_features, device, self.input_mode, poll, validation_partial)
+      validation_partial = (0.0, 0)
       train_epoch_loss = train_loss / seen
       if secondary_loss < best_loss:
         best_loss, best_epoch = secondary_loss, epoch
@@ -115,14 +152,20 @@ class NodeTrainer:
       history.append(entry)
       if on_epoch:
         on_epoch(entry)
-      if stale >= self.patience:
-        break
+      epoch += 1
+      batch_number = 0
+      seen, train_loss = 0, 0.0
+      poll()
 
     if best_state is None:
       raise RuntimeError('NODE training did not produce a checkpoint')
     model.load_state_dict(best_state)
-    return {'best_secondary_soft_logloss': best_loss, 'best_epoch': best_epoch,
-            'epochs_completed': len(history), 'history': history}
+    result = {'best_secondary_soft_logloss': best_loss, 'best_epoch': best_epoch,
+              'epochs_completed': len(history), 'history': history}
+    if recovery:
+      recovery.state['node'] = dict(finished=result, weights=best_state, torch_rng=rng_state(device))
+      recovery.commit()
+    return result
 
 
 class VangaTrainer:
@@ -158,15 +201,15 @@ class VangaTrainer:
     if self.settings['verbose']:
       print(json.dumps(record), flush=True)
 
-  def fit(self, primary_train, secondary_train, validation, output_dir):
+  def fit(self, primary_train, secondary_train, validation, output_dir, *, _recovery=None):
     """Train from an empty root; secondary data drives NODE stopping and pruning."""
     args = self.settings
     sources = []
     output = Path(output_dir).resolve()
-    if output.exists():
+    if not _recovery and output.exists():
       raise ValueError('output directory already exists: ' + str(output))
-    output.mkdir(parents=True)
-    (output / 'steps').mkdir()
+    output.mkdir(parents=True, exist_ok=bool(_recovery))
+    (output / 'steps').mkdir(exist_ok=bool(_recovery))
     device = choose_device(args['device'])
     torch.set_num_threads(args['cpu_threads'])
     torch.manual_seed(args['seed'])
@@ -220,7 +263,25 @@ class VangaTrainer:
       write_json(output / 'metrics.json', result)
 
       step = 0
-      while True:
+      search = _recovery.state.get('search') if _recovery else None
+      if search:
+        result = dict(search['result'], history=list(search['result']['history']))
+        self.metrics_ = result
+        started -= result['elapsed_seconds']
+        step = len(result['history'])
+        best_loss, best_step = result['best_validation_logloss'], result['best_step']
+        stale_steps = result['topology_steps_without_significant_improvement']
+        previous_mode, mode, extend_loss = search['next']
+        path = output / 'steps' / ('step-{:04d}'.format(step)) / 'node_model.pt'
+        weights = torch.load(path, map_location='cpu', weights_only=True)
+        model = AdaptiveVangaModel.from_topology(args['n_features'], weights['topology'], device=device)
+        model.load_state_dict(weights['state_dict'])
+        restore_rng(search['torch_rng'], device)
+        rng.bit_generator.state = search['rng']
+        if not initial_exhausted:
+          for _ in iter_batches(primary, args['batch_size'], args['n_features']):
+            pass
+      while stale_steps < args['topology_patience']:
         step += 1
         add_count = args['mutation_nodes'] + (
           args['extend_extra_nodes'] if mode == 'extend' else 0)
@@ -229,26 +290,27 @@ class VangaTrainer:
         first_batch = initial_batch if step == 1 else None
         node_result = optimizer.fit(model, primary, secondary, scale, device,
                                     initial_batch=first_batch,
-                                    initial_exhausted=initial_exhausted,
+                                    initial_exhausted=initial_exhausted, recovery=_recovery,
                                     on_epoch=lambda item: self._report(
                                       {'step': step, 'mode': mode, **item}))
         step_dir = output / 'steps' / ('step-{:04d}'.format(step))
-        step_dir.mkdir()
+        step_dir.mkdir(exist_ok=bool(_recovery))
         prune = prune_vanga(model, secondary, scale, args['mutation_nodes'],
                             args['eval_batch_size'], args['n_features'],
-                            epsilon=args['prune_epsilon'])
+                            epsilon=args['prune_epsilon'], recovery=_recovery)
         exported = export_adaptive_vanga(model, scale, step_dir)
         val_metrics = evaluate_hard_vanga(model, val, scale, args['eval_batch_size'],
-                                          args['n_features'])
+                                          args['n_features'], recovery=_recovery, split='validation')
         secondary_hard = evaluate_hard_vanga(
-          model, secondary, scale, args['eval_batch_size'], args['n_features'])
+          model, secondary, scale, args['eval_batch_size'], args['n_features'],
+          recovery=_recovery, split='secondary')
         topology = model.topology()
         checkpoint = {'format_version': 1, 'topology': topology,
                       'state_dict': {key: value.detach().cpu() for key, value
                                      in model.state_dict().items()},
                       'n_features': args['n_features'], 'scale': scale.tolist(),
                       'step': step, 'mode': mode}
-        torch.save(checkpoint, step_dir / 'node_model.pt')
+        durable_save(step_dir / 'node_model.pt', checkpoint)
         checkpoint_metadata = {
           'step': step, 'mode': mode, 'added_vanga_nodes': add_count,
           'pruning': prune, 'node_training': node_result,
@@ -291,15 +353,21 @@ class VangaTrainer:
         else:
           next_mode = ('inplace' if improved_best else 'extend')
         previous_mode, mode = mode, next_mode
-        if stale_steps >= args['topology_patience']:
-          break
+        if _recovery:
+          _recovery.state.pop('node', None)
+          _recovery.state.pop('prune', None)
+          _recovery.state.pop('evaluation', None)
+          _recovery.state['search'] = dict(result=result.copy(), next=(previous_mode, mode, extend_loss),
+                                           rng=rng.bit_generator.state, torch_rng=rng_state(device))
+          _recovery.commit()
 
       result.update(status='complete', best_step=best_step,
                     best_validation_logloss=best_loss,
                     elapsed_seconds=time.monotonic() - started,
                     resources=resources(device))
       write_json(output / 'metrics.json', result)
-      best_checkpoint = torch.load(output / 'best_node_model.pt', map_location=device,
+      best_dir = output / 'steps' / ('step-{:04d}'.format(best_step))
+      best_checkpoint = torch.load(best_dir / 'node_model.pt', map_location=device,
                                    weights_only=True)
       best_model = AdaptiveVangaModel.from_topology(
         args['n_features'], best_checkpoint['topology'], device=device)
@@ -308,7 +376,7 @@ class VangaTrainer:
       self.metrics_ = result
       return self
     except BaseException as error:
-      result.update(status='failed', error_type=type(error).__name__, error=str(error),
+      result.update(status='stopped' if isinstance(error, InterruptedError) else 'failed', error_type=type(error).__name__, error=str(error),
                     elapsed_seconds=time.monotonic() - started)
       write_json(output / 'metrics.json', result)
       raise

@@ -8,6 +8,7 @@ import numpy as np
 import torch
 
 from ...dataset import iter_batches
+from .checkpoint import remaining_batches
 from .export import raw_float32_borders
 
 
@@ -127,36 +128,66 @@ def _logloss_sum(logits, labels):
   return np.maximum(logits, 0.0) - logits * labels + np.log1p(np.exp(-np.abs(logits)))
 
 
-def evaluate_hard_vanga(model, dataset, scale, batch_size, n_features):
+def evaluate_hard_vanga(model, dataset, scale, batch_size, n_features, *, recovery=None,
+                        split=None):
   total, rows = 0.0, 0
-  for features, labels in iter_batches(dataset, batch_size, n_features):
+  saved = recovery.state.get('evaluation', {}).get(split) if recovery else None
+  if saved:
+    total, rows = saved['total'], saved['rows']
+    if saved['complete']:
+      return {'logloss': total / rows, 'rows': rows}
+  batches = iter_batches(dataset, batch_size, n_features)
+  for features, labels in remaining_batches(batches, rows):
     scores, _ = _hard_batch(model, features.tocsr(copy=False), scale)
     total += float(_logloss_sum(scores, labels).sum())
     rows += len(labels)
+    if recovery and recovery.due():
+      recovery.state.setdefault('evaluation', {})[split] = dict(total=total, rows=rows, complete=False)
+      recovery.commit()
   if not rows:
     raise ValueError('empty prediction dataset')
+  if recovery:
+    recovery.state.setdefault('evaluation', {})[split] = dict(total=total, rows=rows, complete=True)
+    recovery.commit()
   return {'logloss': total / rows, 'rows': rows}
 
 
-def prune_vanga(model, dataset, scale, target_nodes, batch_size, n_features, epsilon=1e-6):
+def prune_vanga(model, dataset, scale, target_nodes, batch_size, n_features, epsilon=1e-6,
+                recovery=None):
   """Greedily prune within the node budget while loss increase stays within epsilon."""
   remaining = int(target_nodes)
   removed = 0
-  history = []
   next_delta = None
+  saved = recovery.state.get('prune', {}) if recovery else {}
+  history = list(saved.get('history', []))
+  for entry in history:
+    model.remove_split(tuple(entry['path']))
+    removed += entry['removed_nodes']
+  remaining -= removed
+  if 'finished' in saved:
+    return saved['finished']
   while remaining > 0 and model.branch_count():
     paths = [path for path, _ in model.iter_splits()]
     losses = np.zeros(len(paths), dtype=np.float64)
     baseline = 0.0
     rows = 0
     path_indexes = {path: index for index, path in enumerate(paths)}
-    for features, labels in iter_batches(dataset, batch_size, n_features):
+    if 'losses' in saved:
+      losses = np.asarray(saved['losses'], dtype=np.float64)
+      baseline, rows = saved['baseline'], saved['rows']
+      saved = {}
+    batches = iter_batches(dataset, batch_size, n_features)
+    for features, labels in remaining_batches(batches, rows):
       scores, contributions = _hard_batch(model, features.tocsr(copy=False), scale)
       baseline += float(_logloss_sum(scores, labels).sum())
       rows += len(labels)
       matrix = np.column_stack([contributions[path] for path in paths])
       candidate_logits = scores[:, None] - matrix
       losses += _logloss_sum(candidate_logits, labels[:, None]).sum(axis=0)
+      if recovery and recovery.due():
+        recovery.state['prune'] = dict(history=history, baseline=baseline, rows=rows,
+                                       losses=losses.tolist())
+        recovery.commit()
     if not rows:
       raise ValueError('empty pruning dataset')
     deltas = losses / rows - baseline / rows
@@ -173,7 +204,11 @@ def prune_vanga(model, dataset, scale, target_nodes, batch_size, n_features, eps
     removed += removed_subtree
     history.append({'path': list(selected_path), 'removed_nodes': removed_subtree,
                     'delta_logloss': selected_delta, 'remaining_target': remaining})
-  return {'requested_nodes': int(target_nodes), 'removed_nodes': removed,
+  result = {'requested_nodes': int(target_nodes), 'removed_nodes': removed,
           'overshoot_nodes': max(0, removed - int(target_nodes)), 'epsilon': float(epsilon),
           'stopped_early': next_delta is not None,
           'next_best_delta_logloss': next_delta, 'history': history}
+  if recovery:
+    recovery.state['prune'] = dict(history=history, finished=result)
+    recovery.commit()
+  return result

@@ -1,8 +1,10 @@
 """Independent adaptive Vanga runs, function-preserving merge and final fit."""
 
 import json
+import math
 from pathlib import Path
 import time
+from threading import Event
 
 import joblib
 import numpy as np
@@ -10,6 +12,7 @@ import torch
 
 from ...dataset import as_dataset, close_dataset
 from .adaptive_export import evaluate_hard_vanga, export_adaptive_vanga, prune_vanga
+from .checkpoint import TrainingCheckpoint, durable_save, own_run, selection_digest
 from .adaptive_model import AdaptiveVangaModel, VangaSplit
 from .adaptive_trainer import NodeTrainer, VangaTrainer
 from .trainer import choose_device, describe_input, resources, write_json
@@ -49,6 +52,13 @@ def merge_vanga_models(models, n_features, device):
   return merged
 
 
+def _load_model(path, device):
+  saved = torch.load(path, map_location='cpu', weights_only=True)
+  model = AdaptiveVangaModel.from_topology(saved['n_features'], saved['topology'], device=device)
+  model.load_state_dict(saved['state_dict'])
+  return model
+
+
 class IndependentVangaTrainer:
   """Run adaptive Vanga independently, merge the best trees, then fit and prune."""
 
@@ -63,6 +73,7 @@ class IndependentVangaTrainer:
       raise ValueError('independent_tries must be positive')
     if seed < 0:
       raise ValueError('seed must be nonnegative')
+    self._stop = Event()
     self.independent_tries = independent_tries
     self.settings = dict(
       independent_tries=independent_tries, n_features=n_features,
@@ -79,14 +90,42 @@ class IndependentVangaTrainer:
     if self.settings['verbose']:
       print(json.dumps(record), flush=True)
 
-  def fit(self, primary_train, secondary_train, validation, output_dir):
+  def request_stop(self):
+    """Commit at the next safe training boundary; fit raises InterruptedError."""
+    self._stop.set()
+
+  def fit(self, primary_train, secondary_train, validation, output_dir, *, resume=False,
+          checkpoint_interval_seconds=3600, data_identity=None):
+    """Resume a compatible invocation; give stream inputs positioned at the first row.
+
+    data_identity can be the caller's verified fingerprint of all three ordered splits
+    and their feature schema. By default the trainer hashes normalized features/targets.
+    """
+    if not math.isfinite(checkpoint_interval_seconds) or checkpoint_interval_seconds <= 0:
+      raise ValueError('checkpoint_interval_seconds must be finite and positive')
     args = self.settings
     output = Path(output_dir).resolve()
-    if output.exists():
-      raise ValueError('output directory already exists: ' + str(output))
-    output.mkdir(parents=True)
+    with own_run(output, resume):
+      try:
+        inputs = (primary_train, secondary_train, validation)
+        if data_identity is None:
+          data_identity = [selection_digest(data, args['n_features'], args['batch_size'])
+                           for data in inputs]
+        elif not isinstance(data_identity, str) or not data_identity:
+          raise ValueError('data_identity must be a nonempty selection fingerprint')
+        identity = dict(settings={k: v for k, v in args.items()
+                                  if k not in ('verbose', 'log_every_batches')},
+                        data=data_identity, torch=str(torch.__version__))
+        recovery = TrainingCheckpoint(output, identity, resume, self._stop.is_set,
+                                      checkpoint_interval_seconds)
+        return self._fit(*inputs, output, recovery)
+      finally:
+        self._stop.clear()
+
+  def _fit(self, primary_train, secondary_train, validation, output, recovery):
+    args = self.settings
     tries_dir = output / 'tries'
-    tries_dir.mkdir()
+    tries_dir.mkdir(exist_ok=True)
     started = time.monotonic()
     result = {
       'status': 'running', 'algorithm': 'independent-adaptive-vanga',
@@ -94,6 +133,10 @@ class IndependentVangaTrainer:
                        secondary_train=describe_input(secondary_train),
                        validation=describe_input(validation), output_dir=str(output)),
       'tries': [], 'device': args['device']}
+    if 'outer' in recovery.state:
+      result = recovery.state['outer'].copy()
+      result['tries'] = list(result['tries'])
+      started -= result.get('elapsed_seconds', 0.0)
     self.output_dir_, self.metrics_ = output, result
     write_json(output / 'metrics.json', result)
     device = None
@@ -103,7 +146,16 @@ class IndependentVangaTrainer:
     try:
       device = choose_device(args['device'])
       torch.set_num_threads(args['cpu_threads'])
-      for index in range(args['independent_tries']):
+      if result['status'] == 'complete':
+        self.model_ = _load_model(output / 'best_node_model.pt', device)
+        self.scaler_ = joblib.load(output / 'feature_scaler.joblib')
+        return self
+      for summary in result['tries']:
+        completed = tries_dir / ('try-{:04d}'.format(summary['try']))
+        models.append(_load_model(completed / 'best_node_model.pt', 'cpu'))
+        if scaler is None:
+          scaler = joblib.load(completed / 'feature_scaler.joblib')
+      for index in range(len(models), args['independent_tries']):
         try_seed = args['seed'] + index
         try_dir = tries_dir / ('try-{:04d}'.format(index + 1))
         self._report({'event': 'independent_try_started', 'try': index + 1,
@@ -118,7 +170,7 @@ class IndependentVangaTrainer:
           seed=try_seed, cpu_threads=args['cpu_threads'], device=args['device'],
           input_mode=args['input_mode'], log_every_batches=args['log_every_batches'],
           verbose=args['verbose'])
-        trainer.fit(primary_train, secondary_train, validation, try_dir)
+        trainer.fit(primary_train, secondary_train, validation, try_dir, _recovery=recovery)
         if scaler is None:
           scaler = trainer.scaler_
         elif not np.array_equal(scaler.scale_, trainer.scaler_.scale_):
@@ -133,6 +185,9 @@ class IndependentVangaTrainer:
         result['tries'].append(summary)
         result.update(completed_tries=len(models), elapsed_seconds=time.monotonic() - started)
         write_json(output / 'metrics.json', result)
+        recovery.state.pop('search', None)
+        recovery.state['outer'] = dict(result, tries=list(result['tries']))
+        recovery.commit()
         self._report({'event': 'independent_try_finished', **summary})
         del trainer
         if device.type == 'cuda':
@@ -145,7 +200,7 @@ class IndependentVangaTrainer:
       result.update(status='merged-node-training', merged_vanga_nodes=input_nodes,
                     elapsed_seconds=time.monotonic() - started)
       write_json(output / 'metrics.json', result)
-      self._report({'event': 'merge_finished', 'trees': len(models),
+      self._report({'event': 'merge_finished', 'trees': try_count,
                     'merged_vanga_nodes': input_nodes})
 
       for dataset in (primary_train, secondary_train, validation):
@@ -160,18 +215,20 @@ class IndependentVangaTrainer:
         input_mode=args['input_mode'], seed=final_node_seed,
         log_every_batches=args['log_every_batches'])
       final_training = final_optimizer.fit(
-        merged, primary, secondary, scaler.scale_, device,
+        merged, primary, secondary, scaler.scale_, device, recovery=recovery,
         on_epoch=lambda item: self._report({'phase': 'merged-node', **item}))
 
       pruning = prune_vanga(merged, secondary, scaler.scale_, input_nodes,
                             args['eval_batch_size'], args['n_features'],
-                            epsilon=args['prune_epsilon'])
+                            epsilon=args['prune_epsilon'], recovery=recovery)
       exported = export_adaptive_vanga(
         merged, scaler.scale_, output, filename='best_vanga_model.vanga')
       validation_metrics = evaluate_hard_vanga(
-        merged, val, scaler.scale_, args['eval_batch_size'], args['n_features'])
+        merged, val, scaler.scale_, args['eval_batch_size'], args['n_features'],
+        recovery=recovery, split='validation')
       secondary_metrics = evaluate_hard_vanga(
-        merged, secondary, scaler.scale_, args['eval_batch_size'], args['n_features'])
+        merged, secondary, scaler.scale_, args['eval_batch_size'], args['n_features'],
+        recovery=recovery, split='secondary')
       checkpoint = {
         'format_version': 1, 'topology': merged.topology(),
         'state_dict': {key: value.detach().cpu() for key, value
@@ -179,7 +236,7 @@ class IndependentVangaTrainer:
         'n_features': args['n_features'], 'scale': np.asarray(scaler.scale_).tolist(),
         'merged_tries': args['independent_tries'],
         'final_node_seed': final_node_seed}
-      torch.save(checkpoint, output / 'best_node_model.pt')
+      durable_save(output / 'best_node_model.pt', checkpoint)
       result.update(
         status='complete', merge={'input_vanga_nodes': input_nodes,
                                   'final_vanga_nodes': merged.branch_count(),
@@ -193,6 +250,11 @@ class IndependentVangaTrainer:
         elapsed_seconds=time.monotonic() - started,
         resources=resources(device))
       write_json(output / 'metrics.json', result)
+      recovery.state.pop('node', None)
+      recovery.state.pop('prune', None)
+      recovery.state.pop('evaluation', None)
+      recovery.state['outer'] = result.copy()
+      recovery.commit()
       self.model_, self.scaler_, self.metrics_ = merged, scaler, result
       self._report({'event': 'independent_training_complete',
                     'validation_logloss': validation_metrics['logloss'],
@@ -200,7 +262,7 @@ class IndependentVangaTrainer:
                     'pruning': pruning})
       return self
     except BaseException as error:
-      result.update(status='failed', error_type=type(error).__name__, error=str(error),
+      result.update(status='stopped' if isinstance(error, InterruptedError) else 'failed', error_type=type(error).__name__, error=str(error),
                     elapsed_seconds=time.monotonic() - started)
       write_json(output / 'metrics.json', result)
       raise

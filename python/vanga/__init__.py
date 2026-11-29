@@ -1,6 +1,6 @@
 """Vanga tree training with incremental, user-defined data sources."""
 
-__version__ = '0.2.0'
+__version__ = '0.2.1'
 __all__ = ['Dataset', 'LibSvmFileDataset', 'ArrayDataset', 'VangaTrainer', 'NodeTrainer',
            'AdaptiveVangaTrainer', 'IndependentVangaTrainer']
 

@@ -3,6 +3,7 @@
 
 import argparse
 import math
+import signal
 from pathlib import Path
 
 
@@ -22,6 +23,8 @@ def parse_args(argv=None):
   parser.add_argument('--validation', type=Path, required=True,
                       help='LibSVM input for step selection and outer stopping')
   parser.add_argument('--output-dir', type=Path, required=True)
+  parser.add_argument('--resume', action='store_true',
+                      help='continue from the committed checkpoint in --output-dir')
   parser.add_argument('--independent-tries', type=positive_int, default=1,
                       help='number of sequential adaptive runs with different seeds')
   parser.add_argument('--n-features', type=positive_int, default=16384)
@@ -56,8 +59,10 @@ def parse_args(argv=None):
   for path in (args.primary_train, args.secondary_train, args.validation):
     if not path.is_file():
       parser.error('input file does not exist: ' + str(path))
-  if args.output_dir.exists():
+  if args.output_dir.exists() and not args.resume:
     parser.error('--output-dir already exists: ' + str(args.output_dir))
+  if args.resume and not (args.output_dir / 'resume.pt').is_file():
+    parser.error('--resume requires an existing resume.pt')
   return args
 
 
@@ -84,10 +89,16 @@ def main(argv=None):
     input_mode=args.input_mode,
     log_every_batches=args.log_every_batches,
     verbose=not args.quiet)
+  handlers = {s: signal.signal(s, lambda *_: trainer.request_stop())
+              for s in (signal.SIGTERM, signal.SIGINT)}
   try:
-    trainer.fit(args.primary_train, args.secondary_train, args.validation, args.output_dir)
+    trainer.fit(args.primary_train, args.secondary_train, args.validation, args.output_dir,
+                resume=args.resume)
   except Exception as error:
     raise SystemExit(type(error).__name__ + ': ' + str(error))
+  finally:
+    for sig, handler in handlers.items():
+      signal.signal(sig, handler)
   return 0
 
 
