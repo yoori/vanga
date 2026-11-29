@@ -524,9 +524,9 @@ namespace Vanga
     static const int LBFGS_PAST = 0;
     static const double LBFGS_DELTA = 0.;
 
-    const int n = yes_res.size() + 1;
+    int n = yes_res.size() + 1;
     const int orthantwise_start = 0;
-    const int orthantwise_end = n;
+    int orthantwise_end = -1;
     const double orthantwise_c = 0.;
     const int max_iterations = 1000;
 
@@ -579,9 +579,7 @@ namespace Vanga
     double* w = &(w_buf->buf()[0]);
 
     // Allocate limited memory storage.
-    Gears::IntrusivePtr<BufferPtr<double>> lm_buf = BufferProvider<double>::instance().get();
-    lm_buf->buf().resize(n);
-    double* lm = &(lm_buf->buf()[0]);
+    std::vector<LBFSGIterationData> lm(m);
 
     std::vector<Gears::IntrusivePtr<BufferPtr<double>>> buf_holders;
 
